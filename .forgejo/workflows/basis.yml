@@ -1,0 +1,43 @@
+name: Basis
+
+# Wie .github/workflows/basis.yml, für Forgejo Actions: zählt mit git statt
+# mit gh. Siehe docs/entwicklung/ci.md, „Basis aktuell“.
+# Was auf Forgejo anders ist: Siehe docs/entwicklung/ci.md, „Forgejo“.
+on:
+  pull_request:
+    types: [opened, synchronize, reopened, edited]
+
+jobs:
+  basis:
+    name: Basis aktuell
+    runs-on: pruefen
+    timeout-minutes: 30
+    steps:
+      - name: Basis und Stand prüfen
+        timeout-minutes: 2
+        env:
+          TOKEN: ${{ github.token }}
+          BASIS: ${{ github.base_ref }}
+          STANDARD: ${{ github.event.repository.default_branch }}
+          NUMMER: ${{ github.event.pull_request.number }}
+          KOPF: ${{ github.event.pull_request.head.sha }}
+        run: |
+          set -euo pipefail
+          if [ "$BASIS" != "$STANDARD" ]; then
+            echo "::error::Die Basis ist $BASIS, nicht $STANDARD. Erst den Vorgänger mergen, dann diese PR auf $STANDARD umstellen."
+            exit 1
+          fi
+          # Nur die Commits, keine Dateien. Das Token steht im Header, nicht
+          # in der Adresse, und nichts davon bleibt in einer .git/config.
+          kopie="$RUNNER_TEMP/basis"
+          rm -rf "$kopie"
+          anmeldung="http.extraheader=Authorization: Basic $(printf 'x-access-token:%s' "$TOKEN" | base64 -w0)"
+          git -c "$anmeldung" clone -q --bare --filter=tree:0 --single-branch --branch "$STANDARD" \
+            "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY.git" "$kopie"
+          git -C "$kopie" -c "$anmeldung" fetch -q origin "refs/pull/$NUMMER/head"
+          hinten=$(git -C "$kopie" rev-list --count "$KOPF..refs/heads/$STANDARD")
+          if [ "$hinten" -ne 0 ]; then
+            echo "::error::Es fehlen $hinten Commits von $STANDARD. Erst auf $STANDARD rebasen oder $STANDARD hineinmergen."
+            exit 1
+          fi
+          echo "Basis $STANDARD, auf dem neuesten Stand."

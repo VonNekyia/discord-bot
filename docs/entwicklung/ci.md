@@ -1,6 +1,6 @@
 ---
 title: CI und Ablauf einer PR
-description: Welche Checks bei jeder PR laufen, welche das Ruleset von main verlangt und wie eine PR auf den neuesten Stand kommt.
+description: Welche Checks bei jeder PR laufen, welche das Ruleset von main verlangt, wie eine PR auf den neuesten Stand kommt und was dieselben Checks unter Forgejo Actions anders machen.
 code:
   - .github/workflows/basis.yml
   - .github/workflows/doku.yml
@@ -9,6 +9,10 @@ code:
   - .github/pruefe-lizenzen.mjs
   - .github/workflows/frontend.yml
   - web/lighthouserc.cjs
+  - .forgejo/workflows/basis.yml
+  - .forgejo/workflows/doku.yml
+  - .forgejo/workflows/backend.yml
+  - .forgejo/workflows/frontend.yml
 ---
 
 # CI und Ablauf einer PR
@@ -184,3 +188,85 @@ Stand 2026-10-11 meldet jeder Lauf, dass `actions/checkout` und
 `actions/setup-node` in `v4` für Node 20 gebaut sind und GitHub sie unter
 Node 24 ausführt. Der Wechsel auf eine neue Hauptversion ist eine eigene
 PR.
+
+## Forgejo
+
+Dieselben vier Checks gibt es für
+[Forgejo Actions](https://forgejo.org/docs/latest/user/actions/basic-concepts/)
+unter `.forgejo/workflows/`: gleiche Namen, gleiche Schritte, gleiche
+Befehle und Schwellen. GitHub führt sie nicht aus; die Workflows unter
+`.github/workflows/` bleiben, wie sie sind. Wer einen Check ändert, ändert
+beide Fassungen im selben PR. Warum es zwei Sätze sind, steht in
+[0024](../entscheidungen/0024-checks-fuer-forgejo.md).
+
+Stand 2026-12-17 ist keiner der vier auf Forgejo gelaufen. Geprüft sind
+die Syntax und, was sich lokal nachstellen lässt.
+
+Die Jobs laufen mit `runs-on: pruefen` direkt auf dem Runner, ohne Docker.
+Er muss mitbringen: `bash`, `git`, `curl`, `pkill`, ein Node für die
+Actions, `initdb`, `pg_ctl` und `psql` von PostgreSQL 18 und Chromium
+unter `/usr/bin/google-chrome`.
+
+| Workflow | anders als auf GitHub | Grund |
+|---|---|---|
+| alle | kein `permissions:` | Forgejo übergeht den Schlüssel, siehe [Unterschiede zu GitHub Actions](https://forgejo.org/docs/latest/user/actions/github-actions/) |
+| alle | `timeout-minutes: 30` | mehr lässt der Runner nicht zu |
+| `basis.yml` | zählt die fehlenden Commits mit `git rev-list` in einer Kopie ohne Dateien unter `$RUNNER_TEMP`; die Adresse kommt aus `GITHUB_SERVER_URL` und `GITHUB_REPOSITORY` | kein `gh` auf dem Runner |
+| `basis.yml` | ohne den Typ `ready_for_review` | Forgejo nennt ihn nicht, siehe [`on.pull_request`](https://forgejo.org/docs/latest/user/actions/reference/#onpull_request) |
+| `doku.yml` | die Probe verbiegt Verweis und Überschrift in `.forgejo/workflows/` | so prüft sie die Dateien, die dort laufen |
+| `backend.yml` | `initdb` legt die PostgreSQL unter `$RUNNER_TEMP` an, `pg_ctl` startet sie auf `127.0.0.1:5432` und stoppt sie nach den Tests, auch nach einem Fehlschlag; Benutzer, Datenbank und Passwort wie im Service | ohne Docker gibt es kein `services:` |
+| `backend.yml` | Locale `C.UTF-8` statt `en_US.utf8` | die bringt jedes Debian mit; die Tests sortieren in der Datenbank nur `bigint` |
+| `backend.yml`, `frontend.yml` | `actions/setup-node` ohne `cache: npm` | der Runner hat keinen Cache |
+| `frontend.yml` | `serve.mjs` und der API-Stub schreiben in Dateien unter `$RUNNER_TEMP`; ein Schritt am Ende beendet beide, auch nach einem Fehlschlag | siehe „Prozesse im Hintergrund“ |
+| `frontend.yml` | `CHROME_PATH=/usr/bin/google-chrome` für Lighthouse | das Chromium des Runners; `web/lighthouserc.cjs` startet es schon mit `--no-sandbox` |
+| `frontend.yml` | `forgejo/upload-artifact` statt `actions/upload-artifact` | v4 von GitHub läuft nur gegen GitHub selbst, siehe dessen [README](https://github.com/actions/upload-artifact#v4---whats-new) |
+
+Lint ruft auch dort `--format=github` auf. Im Log steht so jeder Fund mit
+Datei und Zeile.
+
+### Node 24
+
+`bot/` und `web/` verlangen Node 24, der Runner bringt ein älteres mit.
+`actions/setup-node` lädt Node 24 in jedem Lauf neu. Die Action selbst
+läuft mit dem Node des Runners.
+
+### Actions auf Forgejo
+
+Eine Action ohne Adresse, etwa `actions/checkout`, holt Forgejo von
+`DEFAULT_ACTIONS_URL`, ohne andere Einstellung `https://data.forgejo.org`,
+siehe
+[`jobs.<job_id>.steps[*].uses`](https://forgejo.org/docs/latest/user/actions/reference/#jobsjob_idstepsuses).
+Dort liegen `actions/checkout` und `actions/setup-node` mit denselben
+Commits wie auf GitHub. Stand 2026-12-17 gibt es beide SHAs aus den
+Workflows dort:
+
+```bash
+git ls-remote https://data.forgejo.org/actions/checkout 'v4*'
+```
+
+`forgejo/upload-artifact` steht mit voller Adresse im Workflow,
+`https://data.forgejo.org/forgejo/upload-artifact@<SHA>`. So hängt die
+Quelle nicht an der Einstellung der Instanz. Auch hier steht der volle
+Commit-SHA, der Tag als Kommentar dahinter.
+
+Renovate liest auch `.forgejo/workflows/`, siehe
+[github-actions](https://docs.renovatebot.com/modules/manager/github-actions/).
+Ein neuer SHA für `actions/checkout` oder `actions/setup-node` kommt darum
+in beiden Fassungen zugleich.
+
+### Prozesse im Hintergrund
+
+Der Runner beendet nach einem Lauf nichts, was ein Schritt im Hintergrund
+gestartet hat. Bei einem Abbruch beendet er nur die Prozessgruppe des
+laufenden Schritts, siehe
+[`RunCmdInGroup`](https://code.forgejo.org/forgejo/runner/src/branch/main/act/common/cmdgroup.go).
+Der Runner lebt über viele Läufe. Ein Rest hielte den Port, und der
+nächste Lauf würde rot. Darum:
+
+- Jeder Workflow beendet selbst, was er startet, in einem Schritt mit
+  `if: always()`.
+- Vor dem Start beendet `pkill` Reste eines abgebrochenen Laufs:
+  `postgres` im Backend, `node serve.mjs 4173` und den API-Stub im
+  Frontend. Auf dem Runner läuft immer nur ein Lauf.
+- Die Ausgabe der Server geht in Dateien, damit kein Schritt auf sie
+  wartet.

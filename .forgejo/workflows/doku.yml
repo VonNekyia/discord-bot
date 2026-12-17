@@ -1,0 +1,46 @@
+name: Doku
+
+# Wie .github/workflows/doku.yml, für Forgejo Actions.
+# Siehe docs/entwicklung/ci.md, „Doku“.
+# Was auf Forgejo anders ist: Siehe docs/entwicklung/ci.md, „Forgejo“.
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  doku:
+    name: Doku
+    runs-on: pruefen
+    timeout-minutes: 30
+    steps:
+      # Actions fest an einen Commit, ohne gespeichertes Token.
+      # Siehe docs/entwicklung/ci.md, „Actions und Images“.
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+
+      - name: Verweise, Links und Frontmatter
+        timeout-minutes: 5
+        run: bash .github/pruefe-doku.sh
+
+      # Die Probe verbiegt je einen Verweis, eine Überschrift, einen Link, eine
+      # Überschrift hinter einem Link und einen Pfad unter code: und nimmt
+      # einer Seite den title. Die Prüfung muss alle sechs melden. Verweis
+      # und Überschrift verbiegt sie in den Abläufen dieses Ordners.
+      - name: Probe, dass die Prüfung anschlägt
+        timeout-minutes: 5
+        run: |
+          sed -i '0,/Siehe docs\/entwicklung\/ci\.md/s//Siehe docs\/entwicklung\/gibt-es-nicht.md/' .forgejo/workflows/basis.yml
+          sed -i '0,/„Doku“/s//„Gibt es nicht“/' .forgejo/workflows/doku.yml
+          sed -i '0,/](docs\/index\.md)/s//](docs\/gibt-es-nicht.md)/' README.md
+          sed -i '0,/](docs\/entwicklung\/ci\.md), „Basis aktuell“/s//](docs\/entwicklung\/ci.md), „Gibt es nicht“/' AGENTS.md
+          sed -i '0,/^  - \.github\/pruefe-doku\.sh$/s//  - .github\/gibt-es-nicht.sh/' docs/entwicklung/ci.md
+          sed -i '0,/^title: /{//d}' docs/entscheidungen/0001-nur-prs-mit-aktueller-basis.md
+          test "$(git diff --name-only | wc -l)" -eq 6
+          if bash .github/pruefe-doku.sh > probe.txt; then
+            echo "Die Prüfung hat nichts gemeldet."
+            exit 1
+          fi
+          sed 's/^::error /Probe: /' probe.txt
+          test "$(grep -c '^::error ' probe.txt)" -eq 6
