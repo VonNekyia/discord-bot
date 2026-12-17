@@ -1,0 +1,90 @@
+name: Backend
+
+# Wie .github/workflows/backend.yml, für Forgejo Actions: die PostgreSQL
+# startet der Lauf selbst. Siehe docs/entwicklung/ci.md, „Backend“.
+# Was auf Forgejo anders ist: Siehe docs/entwicklung/ci.md, „Forgejo“.
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+defaults:
+  run:
+    working-directory: bot
+
+jobs:
+  backend:
+    name: Backend
+    runs-on: pruefen
+    timeout-minutes: 30
+    # Die Wegwerf-PostgreSQL dieses Laufs; das Passwort ist kein Secret.
+    env:
+      DB_HOST: 127.0.0.1
+      DB_PORT: 5432
+      DB_NAME: kitty
+      DB_USER: kitty
+      DB_PASSWORD: ci
+    steps:
+      # Actions fest an einen Commit, ohne gespeichertes Token.
+      # Siehe docs/entwicklung/ci.md, „Actions und Images“.
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: 24
+
+      - run: npm ci
+
+      # Siehe docs/entwicklung/lint.md, „Aufrufen“.
+      - name: Lint
+        timeout-minutes: 5
+        run: |
+          set -o pipefail
+          npm run lint --silent -- --format=github | sed 's|^\(::[a-z]* file=\)|\1bot/|'
+
+      # Erst beenden, was ein abgebrochener Lauf am Port liess, dann ein
+      # neuer Cluster. Siehe docs/entwicklung/ci.md, „Forgejo“.
+      - name: PostgreSQL starten
+        timeout-minutes: 2
+        run: |
+          pkill -QUIT -u "$(id -u)" -x postgres || true
+          daten="$RUNNER_TEMP/postgres"
+          printf '%s\n' "$DB_PASSWORD" > "$RUNNER_TEMP/passwort"
+          initdb -D "$daten" -U "$DB_USER" --pwfile="$RUNNER_TEMP/passwort" \
+            --auth=scram-sha-256 --encoding=UTF8 --locale=C.UTF-8 > /dev/null
+          pg_ctl -D "$daten" -l "$RUNNER_TEMP/postgres.log" -w start \
+            -o "-c listen_addresses=$DB_HOST -c port=$DB_PORT" || { cat "$RUNNER_TEMP/postgres.log"; exit 1; }
+          PGPASSWORD="$DB_PASSWORD" psql -h "$DB_HOST" -p "$DB_PORT" -U "$DB_USER" -d postgres -q -c "CREATE DATABASE $DB_NAME"
+
+      - name: Build und Tests
+        timeout-minutes: 10
+        run: npm test
+
+      # Auch nach einem Fehlschlag: Der Runner beendet sie nicht von selbst.
+      - name: PostgreSQL stoppen
+        if: always()
+        timeout-minutes: 2
+        run: pg_ctl -D "$RUNNER_TEMP/postgres" -m immediate stop || true
+
+      - name: Sicherheitslücken
+        timeout-minutes: 5
+        run: npm audit --omit=dev --audit-level=high
+
+      - name: Lizenzen
+        timeout-minutes: 2
+        run: node ../.github/pruefe-lizenzen.mjs package-lock.json
+
+      # Ein Paket unter GPL muss die Prüfung anschlagen lassen, auch wenn die
+      # GPL hinter einer Klammer mit AND steht; eine Wahl mit OR nicht.
+      - name: Probe, dass die Lizenzprüfung anschlägt
+        timeout-minutes: 2
+        run: |
+          echo '{"packages":{"":{},"node_modules/x":{"license":"GPL-3.0"},"node_modules/y":{"license":"(MIT OR GPL-3.0)"},"node_modules/z":{"license":"(MIT OR GPL-3.0) AND GPL-2.0"}}}' > probe.json
+          if node ../.github/pruefe-lizenzen.mjs probe.json > probe.txt; then
+            echo "Die Prüfung hat nichts gemeldet."
+            exit 1
+          fi
+          sed 's/^::error /Probe: /' probe.txt
+          test "$(grep -c '^::error ' probe.txt)" -eq 2
